@@ -33,6 +33,7 @@ import soundfile as sf
 import streamlit as st
 import streamlit.components.v1 as components
 from pydub import AudioSegment
+from scipy.signal import butter, lfilter, sosfilt
 from TTS.api import TTS
 
 # Suppress torchaudio warnings
@@ -345,89 +346,147 @@ def preprocess_audio_file(file_bytes: bytes, do_trim: bool = True,
         raise Exception(f"Audio preprocessing failed: {str(e)}")
 
 
-def synthesize_speech(tts_model: TTS, text: str, speaker_wav_path: str, 
-                     language: str = "en", style: str = "neutral",
-                     speed_override: Optional[float] = None,
-                     emotion_override: Optional[str] = None) -> str:
+# Accent presets. XTTS copies the accent of the reference clip, but with free
+# sampling it drifts toward the American English it was mostly trained on.
+# Lower temperature / top_p plus more reference conditioning keeps the output
+# closer to the reference speaker's own accent.
+DEFAULT_ACCENT = "Indian English (stay close to my reference)"
+ACCENT_PRESETS: Dict[str, Dict[str, Any]] = {
+    DEFAULT_ACCENT: {
+        "temperature": 0.35, "top_k": 30, "top_p": 0.7,
+        "gpt_cond_len": 30, "gpt_cond_chunk_len": 6,
+        "max_ref_len": 30, "sound_norm_refs": True,
+    },
+    "Balanced (reference accent, more natural variation)": {
+        "temperature": 0.55, "top_k": 40, "top_p": 0.8,
+        "gpt_cond_len": 20, "gpt_cond_chunk_len": 6,
+        "max_ref_len": 30, "sound_norm_refs": True,
+    },
+    "Model default (tends toward American)": {},
+}
+
+
+def synthesize_speech(tts_model: TTS, text: str, speaker_wav_path: str,
+                      language: str = "en", accent: str = DEFAULT_ACCENT,
+                      speed: float = 1.0) -> str:
     """
     Generate speech using XTTS v2 model.
-    
+
     Args:
         tts_model: Loaded TTS model instance
         text: Text to synthesize
         speaker_wav_path: Path to reference speaker audio
         language: Target language code
-        style: Voice style preset
-        speed_override: Custom speed value (overrides style preset)
-        emotion_override: Custom emotion value (overrides style preset)
-        
+        accent: Key of ACCENT_PRESETS controlling sampling / conditioning
+        speed: Speaking pace (1.0 = normal)
+
     Returns:
         str: Path to generated WAV file
     """
-    # Generate unique filename with timestamp
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output_path = os.path.join(OUTPUTS_DIR, f"xtts_{timestamp}.wav")
-    
-    # Style presets
-    style_presets = {
-        "neutral": {"speed": 1.0, "emotion": None},
-        "fast": {"speed": 1.1, "emotion": None},
-        "expressive": {"speed": 1.0, "emotion": "happy"},
-    }
-    
-    # Get style parameters or use defaults
-    params = style_presets.get(style, {"speed": 1.0, "emotion": None})
-    
-    # Apply overrides if provided
-    if speed_override is not None:
-        params["speed"] = float(speed_override)
-    if emotion_override is not None and emotion_override != "None":
-        params["emotion"] = emotion_override
-    if params.get("emotion") == "None":
-        params["emotion"] = None
-    
-    # Generate speech
+    output_path = os.path.join(
+        OUTPUTS_DIR, f"xtts_{timestamp}_{uuid.uuid4().hex[:6]}.wav"
+    )
+
+    gen_params = dict(ACCENT_PRESETS.get(accent, ACCENT_PRESETS[DEFAULT_ACCENT]))
+
     tts_model.tts_to_file(
         text=text,
         file_path=output_path,
         speaker_wav=speaker_wav_path,
         language=language,
-        speed=params["speed"],
-        emotion=params["emotion"],
+        speed=float(speed),
+        **gen_params,
     )
-    
+
     return output_path
 
 
-def normalize_audio_loudness(wav_path: str) -> str:
+def _shelf_or_peak(kind: str, fs: int, f0: float, gain_db: float, q: float = 0.707):
+    """RBJ audio-EQ-cookbook biquad coefficients (b, a) for a shelf or peaking filter."""
+    A = 10 ** (gain_db / 40.0)
+    w0 = 2 * np.pi * f0 / fs
+    cos_w, sin_w = np.cos(w0), np.sin(w0)
+    alpha = sin_w / (2 * q)
+    sqA = np.sqrt(A)
+    if kind == "lowshelf":
+        b0 = A * ((A + 1) - (A - 1) * cos_w + 2 * sqA * alpha)
+        b1 = 2 * A * ((A - 1) - (A + 1) * cos_w)
+        b2 = A * ((A + 1) - (A - 1) * cos_w - 2 * sqA * alpha)
+        a0 = (A + 1) + (A - 1) * cos_w + 2 * sqA * alpha
+        a1 = -2 * ((A - 1) + (A + 1) * cos_w)
+        a2 = (A + 1) + (A - 1) * cos_w - 2 * sqA * alpha
+    elif kind == "highshelf":
+        b0 = A * ((A + 1) + (A - 1) * cos_w + 2 * sqA * alpha)
+        b1 = -2 * A * ((A - 1) + (A + 1) * cos_w)
+        b2 = A * ((A + 1) + (A - 1) * cos_w - 2 * sqA * alpha)
+        a0 = (A + 1) - (A - 1) * cos_w + 2 * sqA * alpha
+        a1 = 2 * ((A - 1) - (A + 1) * cos_w)
+        a2 = (A + 1) - (A - 1) * cos_w - 2 * sqA * alpha
+    else:  # peaking
+        b0 = 1 + alpha * A
+        b1 = -2 * cos_w
+        b2 = 1 - alpha * A
+        a0 = 1 + alpha / A
+        a1 = -2 * cos_w
+        a2 = 1 - alpha / A
+    return np.array([b0, b1, b2]) / a0, np.array([1.0, a1 / a0, a2 / a0])
+
+
+def process_audio(wav_path: str, bass_db: float = 0.0, clarity: float = 0.0,
+                  normalize: bool = False, tempo: float = 1.0) -> str:
     """
-    Normalize audio loudness to a consistent level.
-    
+    Apply pace, EQ and loudness processing to a raw generated WAV, in memory.
+
     Args:
-        wav_path: Path to input WAV file
-        
+        wav_path: Path to the raw generated WAV (never modified)
+        bass_db: Low-shelf boost at 120 Hz in dB (0 = off)
+        clarity: 0.0-1.0. Removes low rumble and lifts the speech-presence
+            (3 kHz) and air (8 kHz) bands for a crisper voice.
+        normalize: Scale the peak to -1 dBFS
+        tempo: Playback-rate factor with pitch preserved (1.0 = unchanged)
+
     Returns:
-        str: Path to normalized WAV file
+        str: Path to "<raw>_final.wav". It is rewritten on every call, so
+        repeated tuning does not pile up files in the outputs folder.
     """
+    audio, fs = sf.read(wav_path, dtype="float32")
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+
+    if abs(tempo - 1.0) > 1e-3:
+        audio = librosa.effects.time_stretch(audio, rate=float(tempo))
+
+    if clarity > 0:
+        sos = butter(2, 70, btype="highpass", fs=fs, output="sos")
+        audio = sosfilt(sos, audio)
+        b, a = _shelf_or_peak("peaking", fs, 3000, 4.0 * clarity, q=0.9)
+        audio = lfilter(b, a, audio)
+        b, a = _shelf_or_peak("highshelf", fs, 8000, 3.0 * clarity)
+        audio = lfilter(b, a, audio)
+    if bass_db > 0:
+        b, a = _shelf_or_peak("lowshelf", fs, 120, bass_db)
+        audio = lfilter(b, a, audio)
+
+    # Normalize to -1 dBFS peak when asked; otherwise only prevent clipping
+    peak = float(np.max(np.abs(audio))) if audio.size else 0.0
+    if peak > 0:
+        target = 10 ** (-1.0 / 20) if normalize else 0.98
+        if normalize or peak > 0.98:
+            audio = audio * (target / peak)
+
+    out_path = wav_path.replace(".wav", "_final.wav")
+    sf.write(out_path, audio, fs, subtype="PCM_16")
+    return out_path
+
+
+def apply_post_processing(wav_path: str, bass_db: float, clarity: float,
+                          normalize: bool, tempo: float = 1.0) -> str:
+    """Run process_audio; fall back to the raw audio if processing fails."""
     try:
-        audio_segment = AudioSegment.from_wav(wav_path)
-        
-        # Calculate gain needed to reach target loudness
-        target_dBFS = -1.0
-        if hasattr(audio_segment, "max_dBFS") and audio_segment.max_dBFS is not None:
-            gain_needed = target_dBFS - audio_segment.max_dBFS
-            if np.isfinite(gain_needed) and abs(gain_needed) > 0.1:
-                audio_segment = audio_segment.apply_gain(gain_needed)
-        
-        # Export normalized audio
-        normalized_path = wav_path.replace(".wav", "_norm.wav")
-        audio_segment.export(normalized_path, format="wav")
-        
-        return normalized_path
-        
+        return process_audio(wav_path, bass_db, clarity, normalize, tempo)
     except Exception as e:
-        # Return original path if normalization fails
-        print(f"Warning: Loudness normalization failed: {e}")
+        print(f"Warning: audio processing failed: {e}")
         return wav_path
 
 
@@ -816,54 +875,44 @@ def create_sidebar():
             help="Select the target language for voice synthesis"
         )
 
-        # Style selection
-        style = st.radio(
-            "Voice style", 
-            options=["neutral", "fast", "expressive"], 
+        # Accent selection
+        accent = st.selectbox(
+            "Accent / slang",
+            options=list(ACCENT_PRESETS.keys()),
             index=0,
-            help="Choose a preset voice style"
+            help=(
+                "XTTS copies the accent of your reference clip. The Indian English "
+                "preset keeps generation close to the reference instead of drifting "
+                "toward American English. Use a clean 20-30s Indian-accent clip."
+            ),
         )
-        
-        # Advanced controls
-        advanced_mode = st.checkbox("Advanced controls", value=False)
-        speed_override = None
-        emotion_override = None
-        
-        if advanced_mode:
-            speed_override = st.slider(
-                "Speed", 
-                min_value=0.8, 
-                max_value=1.5, 
-                value=1.0, 
-                step=0.01,
-                help="Adjust speaking speed (0.8 = slower, 1.5 = faster)"
-            )
-            emotion_override = st.selectbox(
-                "Emotion", 
-                options=["None", "happy", "sad", "angry", "surprised", "fearful"], 
-                index=0,
-                help="Add emotional expression to the voice"
-            )
 
         st.markdown("---")
-        
-        # Voice quality settings
-        st.markdown("**Voice Quality Settings**")
-        voice_stability = st.slider(
-            "Voice stability", 
-            min_value=0.0, 
-            max_value=1.0, 
-            value=0.5, 
-            step=0.1,
-            help="Higher values make voice more stable but less expressive"
+        st.markdown("**Voice Controls**")
+
+        pace = st.slider(
+            "Pace",
+            min_value=0.7,
+            max_value=1.4,
+            value=1.0,
+            step=0.05,
+            help="Speaking speed (0.7 = slower, 1.4 = faster)",
         )
-        voice_similarity = st.slider(
-            "Voice similarity", 
-            min_value=0.0, 
-            max_value=1.0, 
-            value=0.75, 
+        bass_db = st.slider(
+            "Bass boost (dB)",
+            min_value=0.0,
+            max_value=12.0,
+            value=0.0,
+            step=0.5,
+            help="Adds low-end warmth and depth (low-shelf at 120 Hz)",
+        )
+        clarity = st.slider(
+            "Voice clarity",
+            min_value=0.0,
+            max_value=1.0,
+            value=0.0,
             step=0.1,
-            help="Higher values make output more similar to reference voice"
+            help="Cuts low rumble and lifts the speech-presence and air bands",
         )
 
         # Output options
@@ -907,11 +956,10 @@ def create_sidebar():
 
     return {
         "language": language,
-        "style": style,
-        "speed_override": speed_override,
-        "emotion_override": emotion_override,
-        "voice_stability": voice_stability,
-        "voice_similarity": voice_similarity,
+        "accent": accent,
+        "pace": pace,
+        "bass_db": bass_db,
+        "clarity": clarity,
         "normalize_output": normalize_output
     }
 
@@ -1148,6 +1196,9 @@ def create_generation_interface(settings: Dict[str, Any]):
     if generate_clicked and st.session_state.speaker_path:
         handle_speech_generation(settings)
 
+    # Latest result with fine-tune controls (persists across reruns)
+    render_result_editor()
+
 
 def handle_speech_generation(settings: Dict[str, Any]):
     """Handle the speech generation process."""
@@ -1164,47 +1215,108 @@ def handle_speech_generation(settings: Dict[str, Any]):
                 text=st.text_area_value.strip(),
                 speaker_wav_path=st.session_state.speaker_path,
                 language=settings["language"],
-                style=settings["style"],
-                speed_override=settings["speed_override"],
-                emotion_override=settings["emotion_override"]
+                accent=settings["accent"],
+                speed=settings["pace"],
             )
-            
-            # Apply loudness normalization if requested
-            final_wav = output_wav
-            if settings["normalize_output"]:
-                try:
-                    final_wav = normalize_audio_loudness(output_wav)
-                except Exception:
-                    st.warning("⚠️ Loudness normalization failed, using original audio")
-                    final_wav = output_wav
+
+            final_wav = apply_post_processing(
+                output_wav, settings["bass_db"], settings["clarity"],
+                settings["normalize_output"]
+            )
 
             # Save generation metadata
             metadata_extras = {
                 "device": DEVICE,
                 "normalized": settings["normalize_output"],
-                "speed": settings["speed_override"],
-                "emotion": settings["emotion_override"],
-                "stability": settings["voice_stability"],
-                "similarity": settings["voice_similarity"]
+                "pace": settings["pace"],
+                "bass_db": settings["bass_db"],
+                "clarity": settings["clarity"],
+                "tempo": 1.0,
             }
-            
-            save_generation_metadata(
+
+            meta_path = save_generation_metadata(
                 output_wav_path=final_wav,
                 text=st.text_area_value.strip(),
                 language=settings["language"],
-                style=settings["style"],
+                style=settings["accent"],
                 reference_name=st.session_state.ref_display_name,
                 extras=metadata_extras
             )
 
-            generation_time = time.time() - start_time
-            st.success(f"✅ Generation completed in {generation_time:.1f} seconds")
-            
-            # Display results
-            display_generation_results(final_wav)
-            
+            # Keep the raw (unprocessed) audio so the fine-tune panel can
+            # re-apply bass / clarity / loudness / tempo without regenerating.
+            st.session_state.last_gen = {
+                "id": uuid.uuid4().hex[:8],
+                "raw": output_wav,
+                "meta_path": meta_path,
+                "seconds": time.time() - start_time,
+                "bass_db": settings["bass_db"],
+                "clarity": settings["clarity"],
+                "normalize": settings["normalize_output"],
+            }
+
         except Exception as e:
             st.error(f"❌ Generation failed: {str(e)}")
+
+
+def update_generation_metadata(meta_path: str, wav_path: str,
+                               extras_update: Dict[str, Any]) -> None:
+    """Point a saved generation's metadata at the tuned audio and its settings."""
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            metadata = json.load(f)
+        metadata["wav"] = os.path.basename(wav_path)
+        metadata.setdefault("extras", {}).update(extras_update)
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(metadata, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"Warning: could not update metadata: {e}")
+
+
+def render_result_editor():
+    """Show the latest generation with live post-generation fine-tuning controls."""
+    gen = st.session_state.get("last_gen")
+    if not gen or not os.path.exists(gen["raw"]):
+        return
+
+    gid = gen["id"]
+    if gen["seconds"] > 0:
+        st.success(f"✅ Generation completed in {gen['seconds']:.1f} seconds")
+    else:
+        st.info("🎚️ Editing a saved generation. Tuned audio replaces its entry in Recent Generations.")
+
+    with st.expander("🎚️ Fine-tune this voice (instant, no regeneration)", expanded=True):
+        col1, col2 = st.columns(2)
+        with col1:
+            bass_db = st.slider(
+                "Bass boost (dB)", 0.0, 12.0, float(gen["bass_db"]), 0.5,
+                key=f"tune_bass_{gid}",
+            )
+            tempo = st.slider(
+                "Pace adjust (×)", 0.8, 1.25, 1.0, 0.05, key=f"tune_tempo_{gid}",
+                help="Speeds up or slows down the finished audio (pitch is kept). "
+                     "Small changes sound clean; for big changes use Pace in the "
+                     "sidebar and regenerate.",
+            )
+        with col2:
+            clarity = st.slider(
+                "Voice clarity", 0.0, 1.0, float(gen["clarity"]), 0.1,
+                key=f"tune_clarity_{gid}",
+            )
+            normalize = st.checkbox(
+                "Normalize loudness", bool(gen["normalize"]),
+                key=f"tune_norm_{gid}",
+            )
+
+    tuned_wav = apply_post_processing(
+        gen["raw"], bass_db, clarity, normalize, tempo=tempo
+    )
+    update_generation_metadata(
+        gen["meta_path"], tuned_wav,
+        {"bass_db": bass_db, "clarity": clarity, "normalized": normalize,
+         "tempo": tempo},
+    )
+    display_generation_results(tuned_wav)
 
 def display_generation_results(wav_path: str):
     """Display the generated audio results with download options."""
@@ -1313,6 +1425,55 @@ def create_generation_entry(metadata: Dict[str, Any]):
             ):
                 handle_resynthesis(metadata)
 
+            # Load this generation into the fine-tune panel
+            if st.button(
+                "🎚️ Fine-tune",
+                key=f"tune_{metadata.get('id', 'unknown')}",
+                help="Adjust bass, clarity, pace and loudness without regenerating",
+            ):
+                load_generation_for_tuning(metadata)
+
+
+def load_generation_for_tuning(metadata: Dict[str, Any]) -> None:
+    """Load a saved generation into the fine-tune panel (Generate Speech section)."""
+    wav_name = metadata.get("wav", "")
+    raw_name = wav_name[:-4] if wav_name.endswith(".wav") else wav_name
+    # Strip processing suffixes to find the original, unprocessed audio
+    stripped = True
+    while stripped:
+        stripped = False
+        for suffix in ("_final", "_norm", "_fx"):
+            if raw_name.endswith(suffix):
+                raw_name = raw_name[: -len(suffix)]
+                stripped = True
+    raw_path = os.path.join(OUTPUTS_DIR, raw_name + ".wav")
+    meta_path = os.path.join(META_DIR, f"{metadata.get('id', '')}.json")
+
+    if not os.path.exists(raw_path):
+        st.error("❌ The original unprocessed audio for this generation is missing.")
+        return
+    if not os.path.exists(meta_path):
+        meta_path = save_generation_metadata(
+            output_wav_path=raw_path,
+            text=metadata.get("text", ""),
+            language=metadata.get("language", "en"),
+            style=metadata.get("style", DEFAULT_ACCENT),
+            reference_name=metadata.get("reference"),
+            extras=metadata.get("extras", {}),
+        )
+
+    extras = metadata.get("extras", {})
+    st.session_state.last_gen = {
+        "id": uuid.uuid4().hex[:8],
+        "raw": raw_path,
+        "meta_path": meta_path,
+        "seconds": 0.0,
+        "bass_db": float(extras.get("bass_db", 0.0)),
+        "clarity": float(extras.get("clarity", 0.0)),
+        "normalize": bool(extras.get("normalized", True)),
+    }
+    st.rerun()
+
 
 def handle_resynthesis(metadata: Dict[str, Any]):
     """Handle re-synthesis of a previous generation."""
@@ -1336,25 +1497,25 @@ def handle_resynthesis(metadata: Dict[str, Any]):
             text=metadata.get("text", ""),
             speaker_wav_path=reference_path,
             language=metadata.get("language", "en"),
-            style=metadata.get("style", "neutral"),
-            speed_override=extras.get("speed"),
-            emotion_override=extras.get("emotion")
+            accent=metadata.get("style", DEFAULT_ACCENT),
+            speed=extras.get("pace", 1.0),
         )
-        
-        # Apply normalization if it was used originally
-        final_output = new_output
-        if extras.get("normalized", False):
-            try:
-                final_output = normalize_audio_loudness(new_output)
-            except Exception:
-                final_output = new_output
-        
+
+        # Re-apply the same enhancements that were used originally
+        final_output = apply_post_processing(
+            new_output,
+            extras.get("bass_db", 0.0),
+            extras.get("clarity", 0.0),
+            extras.get("normalized", False),
+            tempo=extras.get("tempo", 1.0),
+        )
+
         # Save new metadata
         save_generation_metadata(
             output_wav_path=final_output,
             text=metadata.get("text", ""),
             language=metadata.get("language", "en"),
-            style=metadata.get("style", "neutral"),
+            style=metadata.get("style", DEFAULT_ACCENT),
             reference_name=reference_name,
             extras=extras
         )
@@ -1388,11 +1549,11 @@ def create_tips_section():
         - Match the style of your reference audio (formal vs casual)
 
         **3. Optimal Settings**
-        - **Neutral style** works best for most use cases
-        - Adjust **speed** between 0.9-1.1 for natural pacing
-        - Use **emotions** sparingly and match your reference tone
-        - Increase **voice stability** for consistent output
-        - Increase **voice similarity** to match reference more closely
+        - **Accent / slang:** XTTS copies the accent of your reference clip. Use a clean
+          20-30s clip in the accent you want, and keep the *Indian English* preset
+          so generation stays close to it
+        - Adjust **pace** between 0.9-1.1 for natural speech
+        - **Bass boost** adds warmth (try 2-4 dB); **Voice clarity** adds crispness
 
         **4. Reference Speech Guidelines**
         - Use reference audio with similar emotion to desired output
@@ -1402,8 +1563,8 @@ def create_tips_section():
 
         **5. Troubleshooting**
         - If output sounds robotic, try a longer reference sample
-        - If voice doesn't match, increase voice similarity setting
-        - For inconsistent results, increase voice stability
+        - If the accent drifts American, use the Indian English preset and a longer, cleaner reference
+        - For muddy audio, raise Voice clarity; for thin audio, raise Bass boost
         - MP3 export requires FFmpeg installation
         """)
 
