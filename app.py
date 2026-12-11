@@ -97,153 +97,162 @@ initialize_session_state()
 # =============================================================================
 
 def apply_custom_styling():
-    """Apply custom CSS styling for the Streamlit app."""
+    """Apply a shadcn/ui-style (zinc, dark) look to the Streamlit app."""
     st.markdown("""
     <style>
-    /* General page styling */
-    .stApp {
-        background-color: #0E1117;
-        color: #FFFFFF;
-        font-family: 'Inter', sans-serif;
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+
+    /* shadcn zinc dark tokens */
+    :root {
+        --background: #09090b;
+        --foreground: #fafafa;
+        --card: #09090b;
+        --muted: #27272a;
+        --muted-foreground: #a1a1aa;
+        --border: #27272a;
+        --input: #27272a;
+        --ring: #d4d4d8;
+        --primary: #fafafa;
+        --primary-foreground: #18181b;
+        --secondary: #27272a;
+        --radius: 0.5rem;
     }
 
-    /* Container styling */
-    .block-container {
-        padding: 2rem 2rem;
-        border-radius: 12px;
+    html, body, .stApp, button, input, textarea, select {
+        font-family: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif !important;
+    }
+    .stApp { background-color: var(--background); color: var(--foreground); }
+    header[data-testid="stHeader"] { background: transparent; }
+    .block-container { max-width: 760px; padding-top: 2.5rem; padding-bottom: 4rem; }
+
+    /* Typography */
+    h1, h2, h3, h4 { letter-spacing: -0.025em; font-weight: 600 !important; color: var(--foreground); }
+    h1 { font-size: 1.875rem !important; }
+    h3 { font-size: 1.15rem !important; }
+    [data-testid="stCaptionContainer"], .stCaption, small { color: var(--muted-foreground) !important; }
+    hr { border: none; border-top: 1px solid var(--border); margin: 1.75rem 0; }
+
+    /* Card: st.container(border=True) */
+    [data-testid="stVerticalBlockBorderWrapper"] {
+        border: 1px solid var(--border) !important;
+        border-radius: calc(var(--radius) + 4px) !important;
+        background: var(--card);
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
     }
 
-    /* Input field styling */
-    textarea, input, .stTextInput>div>div>input {
-        background-color: #161B22 !important;
-        color: #FFFFFF !important;
-        border-radius: 8px !important;
-        border: 1px solid #2E343F !important;
+    /* Inputs */
+    textarea, input, [data-baseweb="input"], [data-baseweb="textarea"], [data-baseweb="select"] > div {
+        background-color: transparent !important;
+        color: var(--foreground) !important;
+        border-color: var(--input) !important;
+        border-radius: var(--radius) !important;
+    }
+    textarea:focus, input:focus, [data-baseweb="select"] > div:focus-within {
+        border-color: var(--ring) !important;
+        box-shadow: 0 0 0 2px rgba(212, 212, 216, 0.25) !important;
+    }
+    [data-baseweb="select"] > div { min-height: 38px; }
+    div[data-baseweb="menu"], div[data-baseweb="popover"] > div {
+        background-color: #18181b !important;
+        border: 1px solid var(--border) !important;
+        border-radius: var(--radius) !important;
+    }
+    li[role="option"]:hover, li[role="option"][aria-selected="true"] { background-color: var(--muted) !important; }
+    label, [data-testid="stWidgetLabel"] p { color: var(--foreground); font-weight: 500; font-size: 0.875rem; }
+
+    /* Buttons: default = outline, primary = solid (shadcn variants) */
+    .stButton > button, .stDownloadButton > button {
+        border-radius: var(--radius) !important;
+        font-weight: 500 !important;
+        font-size: 0.875rem !important;
+        padding: 0.5rem 1rem !important;
+        background: transparent !important;
+        color: var(--foreground) !important;
+        border: 1px solid var(--input) !important;
+        transition: background-color .15s ease, color .15s ease;
+    }
+    .stButton > button:hover, .stDownloadButton > button:hover {
+        background: var(--secondary) !important;
+        color: var(--foreground) !important;
+        border-color: var(--input) !important;
+        transform: none;
+    }
+    .stButton > button[kind="primary"], button[data-testid="stBaseButton-primary"] {
+        background: var(--primary) !important;
+        color: var(--primary-foreground) !important;
+        border: 1px solid var(--primary) !important;
+    }
+    .stButton > button[kind="primary"]:hover, button[data-testid="stBaseButton-primary"]:hover {
+        background: rgba(250, 250, 250, 0.9) !important;
+        color: var(--primary-foreground) !important;
+    }
+    .stButton > button:disabled {
+        opacity: 0.5; cursor: not-allowed;
+        background: transparent !important; color: var(--muted-foreground) !important;
+    }
+    .stButton > button:focus-visible { box-shadow: 0 0 0 2px var(--ring) !important; outline: none; }
+
+    /* Alerts */
+    [data-testid="stAlert"], [data-testid="stAlertContainer"] {
+        background: #18181b !important;
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        color: var(--foreground) !important;
+    }
+    [data-testid="stAlert"] [data-testid="stAlertContainer"] { border: none; }
+    [data-testid="stAlert"] p { color: var(--foreground) !important; }
+
+    /* Checkbox: white fill needs a dark tick */
+    [data-baseweb="checkbox"] > span:first-child { border-radius: 4px !important; }
+    [data-testid="stCheckbox"] svg,
+    [data-testid="stCheckbox"] svg * {
+        color: var(--primary-foreground) !important;
+        fill: var(--primary-foreground) !important;
+        stroke: var(--primary-foreground) !important;
+    }
+    [data-testid="stCheckbox"] [data-testid="stTooltipIcon"] svg,
+    [data-testid="stCheckbox"] [data-testid="stTooltipIcon"] svg * {
+        fill: none !important;
+        stroke: var(--muted-foreground) !important;
+        color: var(--muted-foreground) !important;
     }
 
-    /* Button styling */
-    .stButton>button {
-        background: linear-gradient(135deg, #1f1c2c, #928DAB) !important;
-        color: white !important;
-        border-radius: 8px !important;
-        border: none !important;
-        font-weight: 600 !important;
-        padding: 0.6rem 1.2rem !important;
-        transition: all 0.2s ease-in-out;
+    /* Expander */
+    [data-testid="stExpander"] {
+        border: 1px solid var(--border) !important;
+        border-radius: var(--radius) !important;
+        background: transparent;
     }
-    .stButton>button:hover {
-        background: linear-gradient(135deg, #485563, #29323c) !important;
-        transform: scale(1.03);
+    [data-testid="stExpander"] summary { font-weight: 500; }
+
+    /* File uploader */
+    [data-testid="stFileUploaderDropzone"] {
+        background: transparent !important;
+        border: 1px dashed var(--input) !important;
+        border-radius: var(--radius) !important;
     }
 
-    /* Radio buttons and select boxes */
-    .stRadio>div, .stSelectbox>div>div {
-        background-color: #161B22 !important;
-        border-radius: 6px !important;
-        padding: 0.4rem !important;
+    /* Sidebar */
+    [data-testid="stSidebar"] {
+        background-color: var(--background) !important;
+        border-right: 1px solid var(--border);
     }
-    .stRadio label, .stSelectbox label {
-        color: #FFFFFF !important;
-    }
+    [data-testid="stSidebar"] h2, [data-testid="stSidebar"] h3 { font-size: 1rem !important; }
 
-    /* Dropdown styling */
-    .stApp [data-baseweb="select"] > div {
-        color: #FFFFFF !important;
-        background-color: #161B22 !important;
-        border: 1px solid #2E343F !important;
-    }
-    .stApp [data-baseweb="select"] input {
-        color: #FFFFFF !important;
-    }
-    .stApp [data-baseweb="select"] svg {
-        fill: #FFFFFF !important;
-    }
-    .stApp div[data-baseweb="menu"] {
-        background-color: #161B22 !important;
-        color: #FFFFFF !important;
-        border: 1px solid #2E343F !important;
-    }
-    .stApp li[data-baseweb="menu-item"] {
-        background-color: #161B22 !important;
-        color: #FFFFFF !important;
-    }
-    .stApp li[data-baseweb="menu-item"]:hover {
-        background-color: #242B36 !important;
-    }
-    .stApp li[data-baseweb="menu-item"][aria-selected="true"] {
-        background-color: #2A313D !important;
-    }
+    /* Audio player */
+    audio { border-radius: 9999px; outline: none; margin-top: 0.5rem; color-scheme: dark; width: 100%; }
 
-    /* Download button styling */
-    .stDownloadButton>button {
-        background: linear-gradient(135deg, #1f1c2c, #928DAB) !important;
-        color: white !important;
-        border-radius: 8px !important;
-        font-weight: 600 !important;
-    }
-    .stDownloadButton>button:hover {
-        background: linear-gradient(135deg, #485563, #29323c) !important;
-        transform: scale(1.02);
-    }
-
-    /* Audio player styling */
-    audio {
-        border-radius: 10px;
-        outline: none;
-        margin-top: 0.5rem;
-    }
-
-    /* Divider styling */
-    hr {
-        border: none;
-        border-top: 1px solid #2E343F;
-        margin: 2rem 0;
-    }
-
-    /* Card styling */
-    .card {
-        padding: 1rem;
-        margin: 1rem 0;
-        border-radius: 12px;
-        background: #1E222A;
-        box-shadow: 0 2px 6px rgba(0,0,0,0.5);
-    }
-
-    /* Remove empty space at top */
-    .stApp > header {
-        display: none;
-    }
-
-    /* Layout improvements */
-    .appview-container .main .block-container {
-        padding-top: 2rem;
-    }
-
-    /* Dropdown text visibility fixes */
-    div[data-baseweb="select"] > div {
-        height: auto !important;
-        min-height: 38px !important;
-        padding-top: 6px !important;
-        padding-bottom: 6px !important;
-        white-space: normal !important;
-        overflow: visible !important;
-    }
-    div[data-baseweb="select"] span {
-        white-space: normal !important;
-        overflow: visible !important;
-        text-overflow: unset !important;
-    }
-
-    /* Active voice badge */
+    /* Badge */
     .active-badge {
         display: inline-block;
-        padding: 6px 10px;
-        border-radius: 8px;
-        background: linear-gradient(90deg, #2ee082, #1fb5a6);
-        color: #042023;
-        font-weight: 700;
-        margin-left: 6px;
+        padding: 2px 10px;
+        border-radius: 9999px;
+        background: var(--primary);
+        color: var(--primary-foreground);
+        font-size: 0.75rem;
+        font-weight: 600;
     }
+    code { background: var(--muted); color: var(--foreground); border-radius: 4px; }
     </style>
     """, unsafe_allow_html=True)
 
@@ -977,15 +986,15 @@ def create_voice_selection_interface():
         horizontal=True
     )
 
-    if voice_option == "Upload new voice":
-        handle_voice_upload()
-    else:
-        handle_voice_gallery()
+    with st.container(border=True):
+        if voice_option == "Upload new voice":
+            handle_voice_upload()
+        else:
+            handle_voice_gallery()
 
 
 def handle_voice_upload():
     """Handle new voice file upload and processing."""
-    st.markdown('<div class="card">', unsafe_allow_html=True)
     
     uploaded_file = st.file_uploader(
         "Upload reference voice (20–30s of clean speech recommended)",
@@ -1044,11 +1053,9 @@ def handle_voice_upload():
         except Exception as e:
             st.error(f"❌ Upload processing failed: {str(e)}")
     
-    st.markdown('</div>', unsafe_allow_html=True)
 
 def handle_voice_gallery():
     """Handle voice selection from the saved gallery."""
-    st.markdown('<div class="card">', unsafe_allow_html=True)
     
     existing_voices = get_voice_gallery()
     
@@ -1061,7 +1068,6 @@ def handle_voice_gallery():
     else:
         st.warning("📁 No saved voices found. Upload a voice to get started.")
     
-    st.markdown('</div>', unsafe_allow_html=True)
 
 
 def create_voice_gallery_management(existing_voices: List[str]):
@@ -1581,30 +1587,29 @@ def main():
     )
 
     # Text input section
-    st.markdown('<div class="card">', unsafe_allow_html=True)
-    st.markdown("### 📝 Text to Synthesize")
+    with st.container(border=True):
+        st.markdown("### 📝 Text to Synthesize")
     
-    # Use a global text area that persists across reruns
-    if "text_input" not in st.session_state:
-        st.session_state.text_input = (
-            "Hello! This is my cloned voice running from a Streamlit web application. "
-            "The voice should sound natural and expressive with proper intonation."
+        # Use a global text area that persists across reruns
+        if "text_input" not in st.session_state:
+            st.session_state.text_input = (
+                "Hello! This is my cloned voice running from a Streamlit web application. "
+                "The voice should sound natural and expressive with proper intonation."
+            )
+    
+        text_input = st.text_area(
+            label="Enter the text you want to convert to speech",
+            value=st.session_state.text_input,
+            height=120,
+            label_visibility="collapsed",
+            help="Enter clear, well-punctuated text for best results. Avoid extremely long sentences.",
+            key="text_area"
         )
     
-    text_input = st.text_area(
-        label="Enter the text you want to convert to speech",
-        value=st.session_state.text_input,
-        height=120,
-        label_visibility="collapsed",
-        help="Enter clear, well-punctuated text for best results. Avoid extremely long sentences.",
-        key="text_area"
-    )
+        # Store text area value globally for access in other functions
+        st.text_area_value = text_input
+        st.session_state.text_input = text_input
     
-    # Store text area value globally for access in other functions
-    st.text_area_value = text_input
-    st.session_state.text_input = text_input
-    
-    st.markdown('</div>', unsafe_allow_html=True)
     st.markdown("---")
 
     # Get sidebar settings
